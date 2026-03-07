@@ -19,81 +19,80 @@ class SmsReceiver : BroadcastReceiver() {
 
     private val TAG = "SmsReceiver"
 
-    override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Telephony.Sms.Intents.SMS_RECEIVED_ACTION) {
-            val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
-            for (sms in messages) {
-                val messageBody = sms.displayMessageBody
-                val sender = sms.displayOriginatingAddress
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
 
-                Log.d(TAG, "Received SMS from: $sender, body: $messageBody")
+        val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return
+        
+        // Remote Config is already initialized by TheSmsReaderApplication
+        val remoteConfig = Firebase.remoteConfig
+        
+        // 1. Get Keywords (Support comma separated list)
+        val keywordsStr = remoteConfig.getString("sms_keywords").ifBlank { Config.DEFAULT_KEYWORD }
+        val keywords = keywordsStr.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        
+        // 2. Get Forward Numbers
+        val forwardNumbersStr = remoteConfig.getString("forward_numbers").ifBlank { Config.DEFAULT_FORWARD_NUMBERS }
+        val forwardNumbers = forwardNumbersStr.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
-                // Fetch the keyword from local Firebase cache, or use default
-                var keyword = Firebase.remoteConfig.getString("sms_keywords")
-                if (keyword.isBlank()) {
-                    keyword = Config.DEFAULT_KEYWORD
-                }
+        for (sms in messages) {
+            val body = sms.displayMessageBody ?: ""
+            val sender = sms.displayOriginatingAddress ?: "Unknown"
+            val bodyLower = body.lowercase()
+
+            // Check if ANY of the keywords exist in the message
+            val match = keywords.any { bodyLower.contains(it) }
+
+            if (match) {
+                Log.d(TAG, "MATCH: Found keyword in message from $sender")
                 
-                Log.d(TAG, "Using keyword for filtering: $keyword")
+                val pendingResult = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        var emailSent = false
+                        if (isNetworkAvailable(context)) {
+                            Log.d(TAG, "Action: Attempting to send Email")
+                            emailSent = EmailSender.sendEmail("Fwd from $sender", body)
+                        }
 
-                if (messageBody != null && messageBody.contains(keyword, ignoreCase = true)) {
-                    Log.d(TAG, "Keyword '$keyword' found.")
-                    
-                    val isOffline = !isNetworkAvailable(context)
-                    
-                    if (isOffline) {
-                        Log.d(TAG, "Device is OFFLINE. Forwarding via SMS instead of Email.")
-                        var forwardNumbersStr = Firebase.remoteConfig.getString("forward_numbers")
-                        if (forwardNumbersStr.isBlank()) {
-                            forwardNumbersStr = Config.DEFAULT_FORWARD_NUMBERS
+                        if (!emailSent) {
+                            Log.d(TAG, "Action: Forwarding via SMS (Reason: Offline or Email Failed)")
+                            forwardSms(context, sender, body, forwardNumbers)
                         }
-                        
-                        val forwardNumbers = forwardNumbersStr.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                        if (forwardNumbers.isNotEmpty()) {
-                            val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                context.getSystemService(SmsManager::class.java)
-                            } else {
-                                SmsManager.getDefault()
-                            }
-                            val forwardMessage = "Fwd from $sender: $messageBody"
-                            for (number in forwardNumbers) {
-                                try {
-                                    smsManager.sendTextMessage(number, null, forwardMessage, null, null)
-                                    Log.d(TAG, "Forwarded to $number via SMS")
-                                } catch (e: Exception) {
-                                    Log.e(TAG, "Failed to forward SMS to $number", e)
-                                }
-                            }
-                        } else {
-                            Log.w(TAG, "No forward numbers configured in Remote Config.")
-                        }
-                    } else {
-                        Log.d(TAG, "Device is ONLINE. Sending email...")
-                        // Use goAsync() to give the broadcast receiver more time to finish
-                        val pendingResult = goAsync()
-                        CoroutineScope(Dispatchers.IO).launch {
-                            try {
-                                val subject = "Forwarded SMS from $sender"
-                                EmailSender.sendEmail(subject, messageBody)
-                            } finally {
-                                pendingResult.finish()
-                            }
-                        }
+                    } finally {
+                        pendingResult.finish()
                     }
                 }
+            } else {
+                Log.d(TAG, "No match for message from $sender. Keywords: $keywords")
+            }
+        }
+    }
+
+    private fun forwardSms(context: Context, sender: String, body: String, numbers: List<String>) {
+        if (numbers.isEmpty()) {
+            Log.e(TAG, "No forward numbers configured!")
+            return
+        }
+        val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.getSystemService(SmsManager::class.java)
+        } else {
+            SmsManager.getDefault()
+        }
+        val message = "Fwd from $sender: $body"
+        for (num in numbers) {
+            try {
+                smsManager.sendTextMessage(num, null, message, null, null)
+                Log.d(TAG, "SMS sent to $num")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to send to $num", e)
             }
         }
     }
 
     private fun isNetworkAvailable(context: Context): Boolean {
-        val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = connectivityManager.activeNetwork ?: return false
-        val activeNetwork = connectivityManager.getNetworkCapabilities(network) ?: return false
-        return when {
-            activeNetwork.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> true
-            activeNetwork.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> true
-            activeNetwork.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> true
-            else -> false
-        }
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val capabilities = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 }

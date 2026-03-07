@@ -17,8 +17,8 @@ object EmailSender {
 
     private const val TAG = "EmailSender"
 
-    suspend fun sendEmail(subject: String, body: String) {
-        withContext(Dispatchers.IO) {
+    suspend fun sendEmail(subject: String, body: String): Boolean {
+        return withContext(Dispatchers.IO) {
             val props = Properties()
             props["mail.smtp.auth"] = "true"
             props["mail.smtp.starttls.enable"] = "true"
@@ -27,7 +27,7 @@ object EmailSender {
 
             val session = Session.getInstance(props, object : Authenticator() {
                 override fun getPasswordAuthentication(): PasswordAuthentication {
-                    return PasswordAuthentication(Config.SMTP_LOGIN, Config.SMTP_PASSWORD)
+                    return PasswordAuthentication(Config.SMTP_LOGIN, Config.SENDER_APP_PASSWORD)
                 }
             })
 
@@ -41,8 +41,10 @@ object EmailSender {
 
                 Transport.send(message)
                 Log.d(TAG, "Email sent successfully.")
+                true
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to send email", e)
+                false
             }
         }
     }
